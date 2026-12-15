@@ -253,10 +253,14 @@ def generate_audit_records(employees, patients, num_records=5000):
         raise ValueError("patients must not be empty")
 
     actions = [
-        "view_patient_record",
-        "update_patient_record",
-        "export_patient_records",
-        "delete_patient_record"
+        "CREATE",
+        "READ",
+        "UPDATE",
+        "DELETE",
+        "EXPORT",
+        "PRINT",
+        "QUERY",
+        "BREAK_GLASS"
     ]
     now = datetime.now()
     audit_records = []
@@ -264,11 +268,11 @@ def generate_audit_records(employees, patients, num_records=5000):
     for event_id in range(1, num_records + 1):
         employee = employees[int(rng.integers(0, len(employees)))]
         patient = patients[int(rng.integers(0, len(patients)))]
-        action = str(rng.choice(actions, p=[0.70, 0.15, 0.10, 0.05]))
+        action = str(rng.choice(actions))
 
-        if action == "export_patient_records":
+        if action in ("EXPORT", "QUERY"):
             records_accessed = int(rng.integers(10, 101))
-        elif action == "view_patient_record":
+        elif action in ("READ", "PRINT"):
             records_accessed = int(rng.integers(1, 11))
         else:
             records_accessed = int(rng.integers(0, 6))
@@ -285,7 +289,7 @@ def generate_audit_records(employees, patients, num_records=5000):
             "device_id": employee["assigned_device"],
             "patient_id": patient["patient_id"],
             "login_status": str(rng.choice(
-                ["success", "failed", "blocked"],
+                ["SUCCESS", "FAILED", "BLOCKED"],
                 p=[0.96, 0.03, 0.01]
             ))
         })

@@ -32,6 +32,7 @@ db_engine = create_engine(connection_string)
 
 drop_tables = """
 DROP TABLE IF EXISTS audit_records CASCADE;
+DROP TABLE IF EXISTS access_logs CASCADE;
 DROP TABLE IF EXISTS patients CASCADE;
 DROP TABLE IF EXISTS employees CASCADE;
 DROP TABLE IF EXISTS devices CASCADE;
@@ -80,6 +81,42 @@ CREATE TABLE patients (
     patient_status VARCHAR(20)
 );
 
+CREATE TABLE access_logs (
+    access_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id INT NOT NULL,
+    patient_id INT NOT NULL,
+    device_id VARCHAR(50) NOT NULL,
+    access_timestamp TIMESTAMP NOT NULL,
+    access_type VARCHAR(25) NOT NULL,
+    access_status VARCHAR(20) NOT NULL,
+    reason_for_access VARCHAR(255),
+    CONSTRAINT fk_access_employee
+        FOREIGN KEY (user_id)
+        REFERENCES employees(user_id),
+    CONSTRAINT fk_access_patient
+        FOREIGN KEY (patient_id)
+        REFERENCES patients(patient_id),
+    CONSTRAINT fk_access_device
+        FOREIGN KEY (device_id)
+        REFERENCES devices(device_id),
+    CONSTRAINT chk_access_type
+        CHECK (access_type IN (
+            'CREATE',
+            'READ',
+            'UPDATE',
+            'DELETE',
+            'EXPORT',
+            'PRINT',
+            'QUERY',
+            'BREAK_GLASS'
+        )),
+    CONSTRAINT chk_access_status
+        CHECK (access_status IN (
+            'SUCCESS',
+            'DENIED'
+        ))
+);
+
 CREATE TABLE audit_records (
     event_id INT PRIMARY KEY,
     user_id INT REFERENCES employees(user_id),
@@ -92,6 +129,53 @@ CREATE TABLE audit_records (
     login_status VARCHAR(20)
 );
 """
+
+create_access_log_trigger = text("""
+CREATE OR REPLACE FUNCTION create_access_log()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.patient_id IS NOT NULL
+       AND NEW.action IN (
+           'CREATE',
+           'READ',
+           'UPDATE',
+           'DELETE',
+           'EXPORT',
+           'PRINT',
+           'QUERY',
+           'BREAK_GLASS'
+       )
+    THEN
+        INSERT INTO access_logs (
+            user_id,
+            patient_id,
+            device_id,
+            access_timestamp,
+            access_type,
+            access_status
+        )
+        VALUES (
+            NEW.user_id,
+            NEW.patient_id,
+            NEW.device_id,
+            NEW.event_timestamp,
+            NEW.action,
+            CASE
+                WHEN NEW.login_status = 'SUCCESS' THEN 'SUCCESS'
+                ELSE 'DENIED'
+            END
+        );
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER audit_record_to_access_log
+AFTER INSERT ON audit_records
+FOR EACH ROW
+EXECUTE FUNCTION create_access_log();
+""")
 
 departments = generate_departments()
 devices = generate_devices()
@@ -153,15 +237,15 @@ insert_audit_records = text("""
 
 with db_engine.begin() as connection:
 
-    # Drop existing tables
     connection.execute(text(drop_tables))
     print("Existing tables dropped.")
 
-    # Recreate tables
     connection.execute(text(create_tables))
     print("Database tables created.")
 
-    # Insert departments
+    connection.execute(create_access_log_trigger)
+    print("Access-log trigger created.")
+
     connection.execute(insert_departments, departments)
     print(f"Departments inserted successfully! ({len(departments)} rows)")
 
@@ -192,10 +276,4 @@ with db_engine.connect() as connection:
     for row in result:
         print(row[0])
 
-    department_df = pd.read_sql(
-        "SELECT * FROM departments ORDER BY department_id",
-        connection
-    )
-
-    print("\nDepartments:")
-    print(department_df)
+   
