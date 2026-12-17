@@ -6,11 +6,15 @@ from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 
 from generate_data import (
+    generate_administrative_actions,
     generate_audit_records,
+    generate_authentication_events,
     generate_departments,
     generate_devices,
     generate_employees,
-    generate_patients
+    generate_on_call_assignments,
+    generate_patients,
+    generate_system_change_events
 )
 
 load_dotenv()
@@ -31,6 +35,11 @@ db_engine = create_engine(connection_string)
 
 
 drop_tables = """
+DROP TABLE IF EXISTS access_review_flags CASCADE;
+DROP TABLE IF EXISTS system_change_events CASCADE;
+DROP TABLE IF EXISTS administrative_actions CASCADE;
+DROP TABLE IF EXISTS authentication_events CASCADE;
+DROP TABLE IF EXISTS on_call_assignments CASCADE;
 DROP TABLE IF EXISTS audit_records CASCADE;
 DROP TABLE IF EXISTS access_logs CASCADE;
 DROP TABLE IF EXISTS patients CASCADE;
@@ -69,6 +78,16 @@ CREATE TABLE employees (
     allowed_end_hour INT
 );
 
+CREATE TABLE on_call_assignments (
+    on_call_id INT PRIMARY KEY,
+    user_id INT NOT NULL REFERENCES employees(user_id),
+    start_timestamp TIMESTAMP NOT NULL,
+    end_timestamp TIMESTAMP NOT NULL,
+    assignment_reason VARCHAR(255) NOT NULL,
+    CONSTRAINT chk_on_call_time_range
+        CHECK (end_timestamp > start_timestamp)
+);
+
 CREATE TABLE patients (
     patient_id INT PRIMARY KEY,
     first_name VARCHAR(50) NOT NULL,
@@ -89,7 +108,10 @@ CREATE TABLE access_logs (
     access_timestamp TIMESTAMP NOT NULL,
     access_type VARCHAR(25) NOT NULL,
     access_status VARCHAR(20) NOT NULL,
-    reason_for_access VARCHAR(255),
+    records_requested INT NOT NULL,
+    records_accessed INT NOT NULL,
+    reason_for_access VARCHAR(255) NOT NULL,
+    break_glass_reason VARCHAR(255),
     CONSTRAINT fk_access_employee
         FOREIGN KEY (user_id)
         REFERENCES employees(user_id),
@@ -122,11 +144,136 @@ CREATE TABLE audit_records (
     user_id INT REFERENCES employees(user_id),
     event_timestamp TIMESTAMP,
     action VARCHAR(25),
-    records_accessed INT,
+    records_requested INT NOT NULL,
+    records_accessed INT NOT NULL,
+    reason_for_access VARCHAR(255) NOT NULL,
+    break_glass_reason VARCHAR(255),
     patient_department_id INT REFERENCES departments(department_id),
     device_id VARCHAR(50) REFERENCES devices(device_id),
     patient_id INT REFERENCES patients(patient_id),
-    login_status VARCHAR(20)
+    access_status VARCHAR(20) NOT NULL,
+    CONSTRAINT chk_audit_action
+        CHECK (action IN (
+            'CREATE', 'READ', 'UPDATE', 'DELETE',
+            'EXPORT', 'PRINT', 'QUERY', 'BREAK_GLASS'
+        )),
+    CONSTRAINT chk_audit_access_status
+        CHECK (access_status IN ('SUCCESS', 'DENIED')),
+    CONSTRAINT chk_audit_record_counts
+        CHECK (
+            records_requested >= 0
+            AND records_accessed >= 0
+            AND records_accessed <= records_requested
+        ),
+    CONSTRAINT chk_audit_break_glass_reason
+        CHECK (
+            (action = 'BREAK_GLASS' AND break_glass_reason IS NOT NULL)
+            OR (action <> 'BREAK_GLASS' AND break_glass_reason IS NULL)
+        )
+);
+
+CREATE TABLE access_review_flags (
+    review_flag_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    audit_event_id INT NOT NULL UNIQUE
+        REFERENCES audit_records(event_id) ON DELETE CASCADE,
+    user_id INT NOT NULL REFERENCES employees(user_id),
+    flag_timestamp TIMESTAMP NOT NULL,
+    flag_type VARCHAR(50) NOT NULL,
+    flag_reason VARCHAR(255) NOT NULL,
+    access_reason VARCHAR(255) NOT NULL,
+    access_status VARCHAR(20) NOT NULL,
+    CONSTRAINT chk_access_review_flag_type
+        CHECK (flag_type IN (
+            'AFTER_HOURS_NOT_ON_CALL',
+        'ROLE_OUTSIDE_AFTER_HOURS_SCOPE',
+        'BREAK_GLASS_REVIEW'
+        )),
+    CONSTRAINT chk_access_review_status
+        CHECK (access_status IN ('SUCCESS', 'DENIED'))
+);
+
+CREATE TABLE authentication_events (
+    auth_event_id INT PRIMARY KEY,
+    user_id INT NOT NULL REFERENCES employees(user_id),
+    device_id VARCHAR(50) REFERENCES devices(device_id),
+    session_id VARCHAR(64),
+    event_timestamp TIMESTAMP NOT NULL,
+    event_type VARCHAR(25) NOT NULL,
+    source_ip INET,
+    failure_reason VARCHAR(255),
+    CONSTRAINT chk_auth_event_type
+        CHECK (event_type IN (
+            'LOGIN_SUCCESS',
+            'LOGIN_FAILED',
+            'LOGIN_BLOCKED',
+            'LOGOUT',
+            'SESSION_TIMEOUT'
+        )),
+    CONSTRAINT chk_auth_failure_reason
+        CHECK (
+            (event_type IN ('LOGIN_FAILED', 'LOGIN_BLOCKED')
+                AND failure_reason IS NOT NULL)
+            OR (event_type NOT IN ('LOGIN_FAILED', 'LOGIN_BLOCKED')
+                AND failure_reason IS NULL)
+        ),
+    CONSTRAINT chk_auth_session
+        CHECK (
+            (event_type IN ('LOGIN_SUCCESS', 'LOGOUT', 'SESSION_TIMEOUT')
+                AND session_id IS NOT NULL)
+            OR (event_type IN ('LOGIN_FAILED', 'LOGIN_BLOCKED')
+                AND session_id IS NULL)
+        )
+);
+
+CREATE TABLE administrative_actions (
+    admin_event_id INT PRIMARY KEY,
+    actor_user_id INT NOT NULL REFERENCES employees(user_id),
+    target_user_id INT REFERENCES employees(user_id),
+    event_timestamp TIMESTAMP NOT NULL,
+    action_type VARCHAR(30) NOT NULL,
+    target_resource VARCHAR(100) NOT NULL,
+    old_value VARCHAR(255),
+    new_value VARCHAR(255),
+    reason VARCHAR(255) NOT NULL,
+    action_status VARCHAR(20) NOT NULL,
+    CONSTRAINT chk_admin_action_type
+        CHECK (action_type IN (
+            'PRIVILEGE_CHANGE',
+            'POLICY_UPDATE',
+            'CONFIG_UPDATE',
+            'ACCOUNT_PROVISION',
+            'ACCOUNT_DEPROVISION'
+        )),
+    CONSTRAINT chk_admin_action_status
+        CHECK (action_status IN ('SUCCESS', 'FAILED', 'BLOCKED'))
+);
+
+CREATE TABLE system_change_events (
+    system_event_id INT PRIMARY KEY,
+    event_timestamp TIMESTAMP NOT NULL,
+    change_type VARCHAR(30) NOT NULL,
+    initiator_user_id INT REFERENCES employees(user_id),
+    service_name VARCHAR(100),
+    device_id VARCHAR(50) REFERENCES devices(device_id),
+    target_system VARCHAR(100) NOT NULL,
+    target_component VARCHAR(100) NOT NULL,
+    change_status VARCHAR(20) NOT NULL,
+    details VARCHAR(255) NOT NULL,
+    correlation_id VARCHAR(64) NOT NULL,
+    CONSTRAINT chk_system_change_type
+        CHECK (change_type IN (
+            'PATCH',
+            'SERVICE_RESTART',
+            'INTEGRATION_API_CALL',
+            'DATA_IMPORT'
+        )),
+    CONSTRAINT chk_system_change_status
+        CHECK (change_status IN ('SUCCESS', 'FAILED', 'BLOCKED')),
+    CONSTRAINT chk_system_change_initiator
+        CHECK (
+            (initiator_user_id IS NOT NULL AND service_name IS NULL)
+            OR (initiator_user_id IS NULL AND service_name IS NOT NULL)
+        )
 );
 """
 
@@ -152,7 +299,11 @@ BEGIN
             device_id,
             access_timestamp,
             access_type,
-            access_status
+            access_status,
+            records_requested,
+            records_accessed,
+            reason_for_access,
+            break_glass_reason
         )
         VALUES (
             NEW.user_id,
@@ -160,10 +311,11 @@ BEGIN
             NEW.device_id,
             NEW.event_timestamp,
             NEW.action,
-            CASE
-                WHEN NEW.login_status = 'SUCCESS' THEN 'SUCCESS'
-                ELSE 'DENIED'
-            END
+            NEW.access_status,
+            NEW.records_requested,
+            NEW.records_accessed,
+            NEW.reason_for_access,
+            NEW.break_glass_reason
         );
     END IF;
 
@@ -177,11 +329,216 @@ FOR EACH ROW
 EXECUTE FUNCTION create_access_log();
 """)
 
+create_after_hours_enforcement_trigger = text("""
+CREATE OR REPLACE FUNCTION enforce_after_hours_role_scope()
+RETURNS TRIGGER AS $$
+DECLARE
+    employee_role VARCHAR(50);
+    allowed_start INT;
+    allowed_end INT;
+    access_hour INT;
+    within_allowed_hours BOOLEAN;
+BEGIN
+    SELECT user_role, allowed_start_hour, allowed_end_hour
+    INTO employee_role, allowed_start, allowed_end
+    FROM employees
+    WHERE user_id = NEW.user_id;
+
+    access_hour := EXTRACT(HOUR FROM NEW.event_timestamp)::INT;
+    IF allowed_start < allowed_end THEN
+        within_allowed_hours :=
+            access_hour >= allowed_start AND access_hour < allowed_end;
+    ELSIF allowed_start > allowed_end THEN
+        within_allowed_hours :=
+            access_hour >= allowed_start OR access_hour < allowed_end;
+    ELSE
+        within_allowed_hours := FALSE;
+    END IF;
+
+    IF NEW.action = 'BREAK_GLASS' THEN
+        IF NEW.patient_id IS NOT NULL
+           AND NEW.event_timestamp IS NOT NULL
+           AND NULLIF(BTRIM(NEW.break_glass_reason), '') IS NOT NULL
+           AND (
+               employee_role = 'clinical_staff'
+               OR (
+                   employee_role = 'administrative_staff'
+                   AND NOT COALESCE(within_allowed_hours, FALSE)
+               )
+           )
+        THEN
+            NEW.access_status := 'SUCCESS';
+            NEW.records_accessed := NEW.records_requested;
+        ELSE
+            NEW.access_status := 'DENIED';
+            NEW.records_accessed := 0;
+            NEW.reason_for_access :=
+                'Denied by break-glass role, schedule, or reason policy.';
+        END IF;
+
+        RETURN NEW;
+    END IF;
+
+    IF NEW.patient_id IS NULL OR NEW.records_requested <= 0 THEN
+        RETURN NEW;
+    END IF;
+
+    IF NOT COALESCE(within_allowed_hours, FALSE)
+       AND (
+           employee_role IS NULL
+           OR employee_role NOT IN (
+           'clinical_staff',
+           'billing_staff',
+           'it_staff'
+           )
+       )
+    THEN
+        NEW.access_status := 'DENIED';
+        NEW.records_accessed := 0;
+        IF LEFT(
+            NEW.reason_for_access,
+            LENGTH('Denied by after-hours role policy.')
+        ) <> 'Denied by after-hours role policy.'
+        THEN
+            NEW.reason_for_access := LEFT(
+                'Denied by after-hours role policy. Original reason: '
+                || NEW.reason_for_access,
+                255
+            );
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS audit_record_after_hours_role_scope ON audit_records;
+
+CREATE TRIGGER audit_record_after_hours_role_scope
+BEFORE INSERT ON audit_records
+FOR EACH ROW
+EXECUTE FUNCTION enforce_after_hours_role_scope();
+""")
+
+create_after_hours_review_trigger = text("""
+CREATE OR REPLACE FUNCTION flag_after_hours_access()
+RETURNS TRIGGER AS $$
+DECLARE
+    employee_role VARCHAR(50);
+    allowed_start INT;
+    allowed_end INT;
+    access_hour INT;
+    within_allowed_hours BOOLEAN;
+    is_on_call BOOLEAN;
+    review_flag_type VARCHAR(50);
+    review_flag_reason VARCHAR(255);
+BEGIN
+    IF NEW.patient_id IS NULL
+       OR (
+           NEW.records_requested <= 0
+           AND NEW.action <> 'BREAK_GLASS'
+       )
+    THEN
+        RETURN NEW;
+    END IF;
+
+    SELECT user_role, allowed_start_hour, allowed_end_hour
+    INTO employee_role, allowed_start, allowed_end
+    FROM employees
+    WHERE user_id = NEW.user_id;
+
+    access_hour := EXTRACT(HOUR FROM NEW.event_timestamp)::INT;
+    IF allowed_start < allowed_end THEN
+        within_allowed_hours :=
+            access_hour >= allowed_start AND access_hour < allowed_end;
+    ELSIF allowed_start > allowed_end THEN
+        within_allowed_hours :=
+            access_hour >= allowed_start OR access_hour < allowed_end;
+    ELSE
+        within_allowed_hours := FALSE;
+    END IF;
+
+    IF NOT within_allowed_hours THEN
+        SELECT EXISTS (
+            SELECT 1
+            FROM on_call_assignments
+            WHERE user_id = NEW.user_id
+              AND start_timestamp <= NEW.event_timestamp
+              AND end_timestamp > NEW.event_timestamp
+        )
+        INTO is_on_call;
+
+        IF employee_role = 'administrative_staff'
+           AND NEW.action = 'BREAK_GLASS'
+           AND NULLIF(BTRIM(NEW.break_glass_reason), '') IS NOT NULL
+        THEN
+            review_flag_type := 'BREAK_GLASS_REVIEW';
+            review_flag_reason :=
+                'Administrative after-hours break-glass access requires review.';
+        ELSIF employee_role NOT IN (
+            'clinical_staff',
+            'billing_staff',
+            'it_staff'
+        ) THEN
+            review_flag_type := 'ROLE_OUTSIDE_AFTER_HOURS_SCOPE';
+            review_flag_reason :=
+                'Employee role is not included in the approved after-hours access scope.';
+        ELSIF NOT is_on_call THEN
+            review_flag_type := 'AFTER_HOURS_NOT_ON_CALL';
+            review_flag_reason :=
+                'Access occurred outside allowed work hours with no active on-call assignment.';
+        ELSE
+            review_flag_type := NULL;
+            review_flag_reason := NULL;
+        END IF;
+
+        IF review_flag_type IS NOT NULL THEN
+            INSERT INTO access_review_flags (
+                audit_event_id,
+                user_id,
+                flag_timestamp,
+                flag_type,
+                flag_reason,
+                access_reason,
+                access_status
+            )
+            VALUES (
+                NEW.event_id,
+                NEW.user_id,
+                NEW.event_timestamp,
+                review_flag_type,
+                review_flag_reason,
+                COALESCE(NEW.break_glass_reason, NEW.reason_for_access),
+                NEW.access_status
+            );
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS audit_record_after_hours_review ON audit_records;
+
+CREATE TRIGGER audit_record_after_hours_review
+AFTER INSERT ON audit_records
+FOR EACH ROW
+EXECUTE FUNCTION flag_after_hours_access();
+""")
+
 departments = generate_departments()
 devices = generate_devices()
 employees = generate_employees(departments, devices)
 patients = generate_patients(departments)
-audit_records = generate_audit_records(employees, patients)
+on_call_assignments = generate_on_call_assignments(employees)
+audit_records = generate_audit_records(
+    employees,
+    patients,
+    on_call_assignments=on_call_assignments
+)
+authentication_events = generate_authentication_events(employees, devices)
+administrative_actions = generate_administrative_actions(employees)
+system_change_events = generate_system_change_events(employees)
 
 insert_departments = text("""
     INSERT INTO departments (department_id, department_name, description)
@@ -212,6 +569,17 @@ insert_employees = text("""
     );
 """)
 
+insert_on_call_assignments = text("""
+    INSERT INTO on_call_assignments (
+        on_call_id, user_id, start_timestamp, end_timestamp,
+        assignment_reason
+    )
+    VALUES (
+        :on_call_id, :user_id, :start_timestamp, :end_timestamp,
+        :assignment_reason
+    );
+""")
+
 insert_patients = text("""
     INSERT INTO patients (
         patient_id, first_name, last_name, date_of_birth, gender,
@@ -225,12 +593,51 @@ insert_patients = text("""
 
 insert_audit_records = text("""
     INSERT INTO audit_records (
-        event_id, user_id, event_timestamp, action, records_accessed,
-        patient_department_id, device_id, patient_id, login_status
+        event_id, user_id, event_timestamp, action, records_requested,
+        records_accessed, reason_for_access, break_glass_reason,
+        patient_department_id, device_id, patient_id, access_status
     )
     VALUES (
-        :event_id, :user_id, :event_timestamp, :action, :records_accessed,
-        :patient_department_id, :device_id, :patient_id, :login_status
+        :event_id, :user_id, :event_timestamp, :action, :records_requested,
+        :records_accessed, :reason_for_access, :break_glass_reason,
+        :patient_department_id, :device_id, :patient_id, :access_status
+    );
+""")
+
+insert_authentication_events = text("""
+    INSERT INTO authentication_events (
+        auth_event_id, user_id, device_id, session_id, event_timestamp,
+        event_type, source_ip, failure_reason
+    )
+    VALUES (
+        :auth_event_id, :user_id, :device_id, :session_id, :event_timestamp,
+        :event_type, :source_ip, :failure_reason
+    );
+""")
+
+insert_administrative_actions = text("""
+    INSERT INTO administrative_actions (
+        admin_event_id, actor_user_id, target_user_id, event_timestamp,
+        action_type, target_resource, old_value, new_value, reason,
+        action_status
+    )
+    VALUES (
+        :admin_event_id, :actor_user_id, :target_user_id, :event_timestamp,
+        :action_type, :target_resource, :old_value, :new_value, :reason,
+        :action_status
+    );
+""")
+
+insert_system_change_events = text("""
+    INSERT INTO system_change_events (
+        system_event_id, event_timestamp, change_type, initiator_user_id,
+        service_name, device_id, target_system, target_component,
+        change_status, details, correlation_id
+    )
+    VALUES (
+        :system_event_id, :event_timestamp, :change_type, :initiator_user_id,
+        :service_name, :device_id, :target_system, :target_component,
+        :change_status, :details, :correlation_id
     );
 """)
 
@@ -246,6 +653,12 @@ with db_engine.begin() as connection:
     connection.execute(create_access_log_trigger)
     print("Access-log trigger created.")
 
+    connection.execute(create_after_hours_enforcement_trigger)
+    print("After-hours role enforcement trigger created.")
+
+    connection.execute(create_after_hours_review_trigger)
+    print("After-hours access review trigger created.")
+
     connection.execute(insert_departments, departments)
     print(f"Departments inserted successfully! ({len(departments)} rows)")
 
@@ -255,11 +668,35 @@ with db_engine.begin() as connection:
     connection.execute(insert_employees, employees)
     print(f"Employees inserted successfully! ({len(employees)} rows)")
 
+    connection.execute(insert_on_call_assignments, on_call_assignments)
+    print(
+        "On-call assignments inserted successfully! "
+        f"({len(on_call_assignments)} rows)"
+    )
+
     connection.execute(insert_patients, patients)
     print(f"Patients inserted successfully! ({len(patients)} rows)")
 
     connection.execute(insert_audit_records, audit_records)
     print(f"Audit records inserted successfully! ({len(audit_records)} rows)")
+
+    connection.execute(insert_authentication_events, authentication_events)
+    print(
+        "Authentication events inserted successfully! "
+        f"({len(authentication_events)} rows)"
+    )
+
+    connection.execute(insert_administrative_actions, administrative_actions)
+    print(
+        "Administrative actions inserted successfully! "
+        f"({len(administrative_actions)} rows)"
+    )
+
+    connection.execute(insert_system_change_events, system_change_events)
+    print(
+        "System change events inserted successfully! "
+        f"({len(system_change_events)} rows)"
+    )
 
 
 
